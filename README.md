@@ -5,8 +5,10 @@ Research code for registering a preoperative CT liver to a laparoscopic image.
 ## Layout
 
 ```
+adapter/      Turns input meshes (e.g. P2I-LReg CT livers) into what a consumer expects. See adapter/README.md
 lus_eval/     Evaluation on LLR-LUS (real patients, tumour ground truth) and the liver-mask tools. See lus_eval/README.md
-dataset/      All data (git-ignored, never committed). LLR-LUS, P2I-LReg, model weights
+tests/        Tests (python -m pytest tests)
+dataset/      All data (git-ignored, never committed). LLR-LUS, P2I-LReg, model weights, adapter output
 papers/       Reference PDFs (git-ignored)
 ```
 

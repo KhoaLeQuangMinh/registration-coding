@@ -1,0 +1,22 @@
+# P2I-LReg CT livers -> nonrigid-data-generation-pipeline (run_nonrigid.py --mesh_source_folder <out>/meshes)
+#
+# Run from the repository root:  python -m adapter adapter/configs/p2ilreg_liver.yaml [--cases 01]
+#
+# Status: report only. The fixes (fill_holes, orient), a second validate and the target are added next.
+
+out: dataset/adapter_out/p2ilreg_liver
+
+source:
+  type: mesh_files
+  pattern: dataset/liver-registration/{case}/model/reconstructed_mesh_world_m.obj
+  units: m
+  name: liver
+
+steps:
+  - type: validate
+    label: as given
+    on_fail: warn               # the CT meshes are known to have holes: record it, do not stop
+    checks:
+      - closed
+      - one_piece
+      - {type: extent, min_m: 0.10, max_m: 0.35}   # a liver is ~15-25 cm; catches unit mistakes

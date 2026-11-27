@@ -1,6 +1,13 @@
-# lus_eval: scoring and mask tools
 numpy
 scipy
+pyyaml
+pytest
+
+# adapter
+vtk
+pymeshfix
+
+# lus_eval: scoring and mask tools
 open3d
 opencv-python
 
