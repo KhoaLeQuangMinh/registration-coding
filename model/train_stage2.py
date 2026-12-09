@@ -97,6 +97,7 @@ def main() -> None:
     ap.add_argument("--rot-deg", type=float, default=5.0)
     ap.add_argument("--trans-mm", type=float, default=5.0)
     ap.add_argument("--sigma-frac", type=float, default=0.05)
+    ap.add_argument("--cached-stage1", type=Path, default=None, help="Path to stage1_synth_preds.npz")
     ap.add_argument("--no-reg", action="store_true", help="Disable Chamfer + regularisers (supervised only)")
     ap.add_argument("--workers", type=int, default=4)
     ap.add_argument("--seed", type=int, default=0)
@@ -126,14 +127,23 @@ def main() -> None:
         )
     else:
         train_cases, val_cases = split_cases(args.data, val_count=args.val_cases, seed=args.seed)
-        noise = PoseScaleNoise(rot_deg=args.rot_deg, trans_mm=args.trans_mm, sigma_frac=args.sigma_frac)
+        cached_map = None
+        if args.cached_stage1 is not None:
+            s1 = np.load(args.cached_stage1, allow_pickle=False)
+            cached_map = {
+                int(i): {"sigma_hat": float(sig), "R_hat": R, "t_hat": t}
+                for i, sig, R, t in zip(s1["indices"], s1["sigma_hat"], s1["R_hat"], s1["t_hat"])
+            }
+        noise = None if cached_map is not None else PoseScaleNoise(
+            rot_deg=args.rot_deg, trans_mm=args.trans_mm, sigma_frac=args.sigma_frac
+        )
         train_ds = CompactDeformDataset(
             args.data, cases=train_cases, n_preop=args.n_preop, n_cloud=args.n_cloud,
-            augment=True, pose_noise=noise, seed=args.seed,
+            augment=True, pose_noise=noise, cached_stage1=cached_map, seed=args.seed,
         )
         val_ds = CompactDeformDataset(
             args.data, cases=val_cases, n_preop=args.n_preop, n_cloud=args.n_cloud,
-            augment=False, pose_noise=noise, seed=args.seed + 1,
+            augment=False, pose_noise=noise, cached_stage1=cached_map, seed=args.seed + 1,
         )
         if args.no_reg:
             weights = Stage2LossWeights(

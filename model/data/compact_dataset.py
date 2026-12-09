@@ -204,6 +204,7 @@ class CompactDeformDataset(Dataset):
         # Augmentation (MODEL_IO.md §6): preop-side rotation Q + +-1 mm noise; NO scale augmentation
         x_in = x_clean.copy()
         c_raw_fps = cloud_fps_cam.copy()
+        Q = np.eye(3, dtype=np.float64)
         if self.augment:
             euler = np.clip(rng.normal(0.0, 0.06, size=3), -0.18, 0.18)
             Q = Rotation.from_euler("zyx", euler).as_matrix()
@@ -220,7 +221,7 @@ class CompactDeformDataset(Dataset):
         if self.cached_stage1 is not None and sample_idx in self.cached_stage1:
             pred = self.cached_stage1[sample_idx]
             sigma_hat = float(pred["sigma_hat"])
-            R_hat = np.asarray(pred["R_hat"], dtype=np.float64)
+            R_hat = np.asarray(pred["R_hat"], dtype=np.float64) @ Q.T
             t_hat = np.asarray(pred["t_hat"], dtype=np.float64)
         else:
             sigma_hat = sigma_true
