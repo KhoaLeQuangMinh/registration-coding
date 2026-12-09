@@ -14,7 +14,7 @@ import torch.nn as nn
 from model.nets.pivots_decoder import gather_neighbors, gather_points, knn_indices
 
 M_TO_MM = 1000.0
-EPS = 1e-12
+EPS = 1e-16
 
 
 def _safe_norm(x: torch.Tensor, dim: int = -1) -> torch.Tensor:
