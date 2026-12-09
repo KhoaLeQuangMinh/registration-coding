@@ -66,7 +66,7 @@ class Stage2DeformLoss(nn.Module):
 
         # 2. One-way Chamfer (cloud_ct -> deformed preop in CT frame, identical to camera frame by rotation invariance)
         deformed_ct = preop_xyz_clean + pred_disp                      # (B, N_p, 3)
-        d_mat = torch.cdist(cloud_ct, deformed_ct)                     # (B, N_c, N_p)
+        d_mat = torch.cdist(cloud_ct, deformed_ct, compute_mode="donot_use_mm_for_euclid_dist")
         loss_cd_oneway = d_mat.min(dim=2).values.mean() * M_TO_MM
 
         # 3. Visible-domain symmetric Chamfer (visible model points <-> cloud_ct), per batch item
@@ -74,7 +74,8 @@ class Stage2DeformLoss(nn.Module):
         for b_i in range(pred_disp.shape[0]):
             vmask = visible[b_i]
             if vmask.any():
-                d_vis = torch.cdist(deformed_ct[b_i, vmask], cloud_ct[b_i])
+                d_vis = torch.cdist(deformed_ct[b_i, vmask], cloud_ct[b_i],
+                                    compute_mode="donot_use_mm_for_euclid_dist")
                 c2m = d_vis.min(dim=0).values.mean()
                 m2c = d_vis.min(dim=1).values.mean()
                 vis_terms.append(0.5 * (c2m + m2c) * M_TO_MM)
