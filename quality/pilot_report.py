@@ -19,6 +19,7 @@ import matplotlib.pyplot as plt
 import numpy as np
 from PIL import Image
 from scipy import ndimage
+from scipy.spatial import cKDTree
 
 
 def pca_range(pts: np.ndarray) -> float:
@@ -112,7 +113,8 @@ def audit_synthetic(synth_dir: Path) -> tuple[list[dict], dict, list[dict]]:
     rows = []
     visuals = []
     checks = {"total": len(sample_paths), "no_nan": 0, "ortho_R": 0, "under_1mb": 0,
-              "corr_under_1mm": 0, "dice_ge_99": 0}
+              "corr_under_1mm": 0, "dice_ge_99": 0, "gt_clean_cd_under_1mm": 0}
+    gt_visuals = []
 
     for sp in sample_paths:
         s = np.load(sp, allow_pickle=False)
@@ -144,9 +146,32 @@ def audit_synthetic(synth_dir: Path) -> tuple[list[dict], dict, list[dict]]:
         ortho = bool(np.allclose(R_true.T @ R_true, np.eye(3), atol=1e-5) and np.isclose(np.linalg.det(R_true), 1.0, atol=1e-5))
         under_1mb = size_kb < 1024.0
 
-        # Exact deformed surface in camera frame
+        # Exact deformed surface in camera frame: R_true (x + d) + t_true = R_true z + t_true
         reg_verts = (d["z_vertices"].astype(np.float64) @ R_true.T) + t_true[None, :]
+        rigid_verts = (c["vertices"].astype(np.float64) @ R_true.T) + t_true[None, :]
         tris = c["triangles"]
+
+        # Ground-truth 3D registration check (using dense deformed surface points for accurate surface distance)
+        dtri = tris[c["dense_tri_id"]]
+        db = c["dense_bary"].astype(np.float64)
+        reg_dense = (db[:, 0:1] * reg_verts[dtri[:, 0]]
+                     + db[:, 1:2] * reg_verts[dtri[:, 1]]
+                     + db[:, 2:3] * reg_verts[dtri[:, 2]])
+        rigid_dense = (db[:, 0:1] * rigid_verts[dtri[:, 0]]
+                       + db[:, 1:2] * rigid_verts[dtri[:, 1]]
+                       + db[:, 2:3] * rigid_verts[dtri[:, 2]])
+        tree_reg = cKDTree(reg_dense)
+        tree_rigid = cKDTree(rigid_dense)
+
+        cloud_clean = s["cloud_clean"].astype(np.float64)
+        valid_clean = cloud_clean[cloud_clean[:, 2] > 0]
+        valid_pts = cloud[cloud[:, 2] > 0]
+        cloud_corr = valid_pts / sigma_true if sigma_true > 1e-6 else valid_pts
+
+        gt_clean_cd_mm = float(tree_reg.query(valid_clean)[0].mean() * 1000.0) if len(valid_clean) else float("nan")
+        gt_rigid_clean_cd_mm = float(tree_rigid.query(valid_clean)[0].mean() * 1000.0) if len(valid_clean) else float("nan")
+        gt_noisy_corr_cd_mm = float(tree_reg.query(cloud_corr)[0].mean() * 1000.0) if len(cloud_corr) else float("nan")
+        gt_noisy_unscaled_cd_mm = float(tree_reg.query(valid_pts)[0].mean() * 1000.0) if len(valid_pts) else float("nan")
 
         # Correspondence error on clean liver pixels
         py, px = s["px_y"].astype(int), s["px_x"].astype(int)
@@ -168,18 +193,19 @@ def audit_synthetic(synth_dir: Path) -> tuple[list[dict], dict, list[dict]]:
 
         # Silhouette check: rendered liver covers mask_clean (occluders may hide parts of liver, so check recall on mask_clean)
         rendered = render_mask_fast(reg_verts, tris, K, h, w) & field
-        # Precision/recall: mask_clean is a subset of unoccluded rendered liver
         inter = int((rendered & mask_clean).sum())
         clean_cov = inter / max(int(mask_clean.sum()), 1)
+        dice_clean = 2.0 * inter / max(int(rendered.sum() + mask_clean.sum()), 1)
+        dice_noisy = 2.0 * int((rendered & mask).sum()) / max(int(rendered.sum() + mask.sum()), 1)
 
         checks["no_nan"] += int(no_nan)
         checks["ortho_R"] += int(ortho)
         checks["under_1mb"] += int(under_1mb)
         checks["corr_under_1mm"] += int(np.isfinite(corr_p95_mm) and corr_p95_mm < 1.0)
         checks["dice_ge_99"] += int(clean_cov >= 0.99)
+        checks["gt_clean_cd_under_1mm"] += int(np.isfinite(gt_clean_cd_mm) and gt_clean_cd_mm < 1.0)
 
         # Distribution metrics (comparable to real P2I-LReg)
-        valid_pts = cloud[cloud[:, 2] > 0]
         med_depth_mm = float(np.median(valid_pts[:, 2]) * 1000.0) if len(valid_pts) else float("nan")
         depth_span_mm = float((np.percentile(valid_pts[:, 2], 95) - np.percentile(valid_pts[:, 2], 5)) * 1000.0) if len(valid_pts) else float("nan")
         ct_range = float(c["ct_range"])
@@ -204,12 +230,24 @@ def audit_synthetic(synth_dir: Path) -> tuple[list[dict], dict, list[dict]]:
             "max_disp_mm": float(disp.max()),
             "corr_p95_mm": corr_p95_mm,
             "clean_mask_cov": clean_cov,
+            "gt_clean_cd_mm": gt_clean_cd_mm,
+            "gt_rigid_clean_cd_mm": gt_rigid_clean_cd_mm,
+            "gt_noisy_corr_cd_mm": gt_noisy_corr_cd_mm,
+            "gt_noisy_unscaled_cd_mm": gt_noisy_unscaled_cd_mm,
+            "gt_dice_clean": dice_clean,
+            "gt_dice_noisy": dice_noisy,
             "sample_kb": round(size_kb, 1),
         }
         rows.append(row)
         if len(visuals) < 60:
             visuals.append({"title": f"Synth #{row['index']} ({case_name})", "mask": mask, "cloud": valid_pts})
-    return rows, checks, visuals
+        if len(gt_visuals) < 60:
+            gt_visuals.append({
+                "title": f"#{row['index']} ({case_name}) clean={gt_clean_cd_mm:.2f}mm corr={gt_noisy_corr_cd_mm:.1f}mm",
+                "rendered": rendered, "mask_clean": mask_clean, "mask": mask,
+                "reg_dense": reg_dense, "cloud_clean": valid_clean, "cloud_corr": cloud_corr,
+            })
+    return rows, checks, visuals, gt_visuals
 
 
 def audit_real(real_dir: Path) -> tuple[list[dict], list[dict]]:
@@ -313,6 +351,53 @@ def make_panel(real_vis: list[dict], synth_vis: list[dict], out_path: Path, n_ea
     plt.close(fig)
 
 
+def make_gt_reg_panel(gt_vis: list[dict], out_path: Path, n_show: int = 6) -> None:
+    """Visual verification that ground truth (R_true, t_true, d_i, sigma_true) aligns 2D silhouettes and 3D clouds."""
+    if not gt_vis:
+        return
+    rng = np.random.default_rng(1)
+    sel = [gt_vis[i] for i in rng.choice(len(gt_vis), size=min(n_show, len(gt_vis)), replace=False)]
+    fig, axes = plt.subplots(len(sel), 3, figsize=(11.0, 2.3 * len(sel)))
+    if len(sel) == 1:
+        axes = axes[None, :]
+    for i, item in enumerate(sel):
+        # Col 0: 2D overlay (green = overlap, red = rendered liver occluded by organs, blue = mask_clean missed)
+        h, w = item["rendered"].shape
+        rgb = np.zeros((h, w, 3), dtype=np.float32)
+        rgb[..., 0] = item["rendered"].astype(np.float32) * 0.7
+        rgb[..., 1] = (item["rendered"] & item["mask_clean"]).astype(np.float32)
+        rgb[..., 2] = (item["mask_clean"] & ~item["rendered"]).astype(np.float32)
+        axes[i, 0].imshow(rgb)
+        axes[i, 0].set_title(item["title"], fontsize=7.5)
+        axes[i, 0].set_axis_off()
+
+        # Col 1: 3D side view (z, -y): registered liver (grey) + cloud_clean (green)
+        reg = item["reg_dense"]
+        if len(reg) > 2500:
+            reg = reg[rng.choice(len(reg), 2500, replace=False)]
+        cc = item["cloud_clean"]
+        if len(cc) > 1500:
+            cc = cc[rng.choice(len(cc), 1500, replace=False)]
+        axes[i, 1].scatter(reg[:, 2] * 1000, -reg[:, 1] * 1000, c="lightgray", s=1, label="GT registered")
+        axes[i, 1].scatter(cc[:, 2] * 1000, -cc[:, 1] * 1000, c="tab:green", s=1.5, label="cloud_clean")
+        axes[i, 1].set_aspect("equal", "box")
+        axes[i, 1].set_title("3D GT registered + cloud_clean (mm)", fontsize=7.5)
+        axes[i, 1].tick_params(labelsize=6)
+
+        # Col 2: 3D side view (z, -y): registered liver (grey) + cloud / sigma_true (orange)
+        cn = item["cloud_corr"]
+        if len(cn) > 1500:
+            cn = cn[rng.choice(len(cn), 1500, replace=False)]
+        axes[i, 2].scatter(reg[:, 2] * 1000, -reg[:, 1] * 1000, c="lightgray", s=1)
+        axes[i, 2].scatter(cn[:, 2] * 1000, -cn[:, 1] * 1000, c="tab:orange", s=1.5)
+        axes[i, 2].set_aspect("equal", "box")
+        axes[i, 2].set_title("3D GT registered + cloud/sigma_true (mm)", fontsize=7.5)
+        axes[i, 2].tick_params(labelsize=6)
+    fig.tight_layout()
+    fig.savefig(out_path, dpi=120)
+    plt.close(fig)
+
+
 def write_csv(path: Path, rows: list[dict]) -> None:
     if not rows:
         return
@@ -330,11 +415,12 @@ def main() -> None:
     args = ap.parse_args()
     args.out.mkdir(parents=True, exist_ok=True)
 
-    s_rows, checks, s_vis = audit_synthetic(args.synth)
+    s_rows, checks, s_vis, gt_vis = audit_synthetic(args.synth)
     r_rows, r_vis = audit_real(args.real)
     write_csv(args.out / "synth_metrics.csv", s_rows)
     write_csv(args.out / "real_metrics.csv", r_rows)
     make_panel(r_vis, s_vis, args.out / "panel_real_vs_synth.png", n_each=6)
+    make_gt_reg_panel(gt_vis, args.out / "panel_gt_registration.png", n_show=6)
 
     n = checks["total"]
     s_single = 100.0 * np.mean([r["single_piece"] for r in s_rows]) if s_rows else 0.0
@@ -342,12 +428,16 @@ def main() -> None:
     lines = [
         f"# Pilot Quality Report ({n} synthetic samples vs {len(r_rows)} real P2I-LReg frames)",
         "",
-        "## 1. Synthetic Integrity Checks",
+        "## 1. Synthetic Integrity & Ground-Truth Registration Checks",
         f"- Finite arrays (no NaNs): **{checks['no_nan']}/{n}**",
         f"- Orthonormal `R_true` (det = +1): **{checks['ortho_R']}/{n}**",
         f"- Sample size `< 1 MB`: **{checks['under_1mb']}/{n}** (median {np.median([r['sample_kb'] for r in s_rows]):.0f} KB, max {np.max([r['sample_kb'] for r in s_rows]):.0f} KB)",
         f"- `pixel_to_surface` p95 error `< 1 mm`: **{checks['corr_under_1mm']}/{n}** (median {np.median([r['corr_p95_mm'] for r in s_rows]):.3f} mm)",
-        f"- Rendered liver covers `mask_clean` (≥ 0.99): **{checks['dice_ge_99']}/{n}**",
+        f"- Rendered GT liver covers `mask_clean` (≥ 0.99): **{checks['dice_ge_99']}/{n}**",
+        f"- **GT 3D registration (`cloud_clean → registered`) `< 1 mm`:** **{checks['gt_clean_cd_under_1mm']}/{n}** (median {_fmt([r['gt_clean_cd_mm'] for r in s_rows])} mm)",
+        f"- GT 3D rigid-only (`cloud_clean → R_true x + t_true`): {_fmt([r['gt_rigid_clean_cd_mm'] for r in s_rows])} mm *(shows true non-rigid deformation error without d_i)*",
+        f"- GT 3D noisy + scale-corrected (`cloud/sigma_true → registered`): {_fmt([r['gt_noisy_corr_cd_mm'] for r in s_rows])} mm",
+        f"- GT 3D noisy unscaled (`cloud → registered`, no sigma): {_fmt([r['gt_noisy_unscaled_cd_mm'] for r in s_rows])} mm",
         "",
         "## 2. Synthetic vs Real P2I-LReg Distributions (median [p25–p75])",
         "| Metric | Real P2I-LReg (n=" + str(len(r_rows)) + ") | Synthetic Pilot (n=" + str(n) + ") |",
@@ -362,7 +452,7 @@ def main() -> None:
         f"| Shape-only deformation mean (mm) | — | {_fmt([r['mean_disp_mm'] for r in s_rows])} |",
         f"| Shape-only deformation max (mm) | — | {_fmt([r['max_disp_mm'] for r in s_rows])} |",
         "",
-        f"Visual panel saved to `{args.out / 'panel_real_vs_synth.png'}`.",
+        f"Visual panels saved to `{args.out / 'panel_real_vs_synth.png'}` and `{args.out / 'panel_gt_registration.png'}`.",
     ]
     report_text = "\n".join(lines) + "\n"
     (args.out / "report.md").write_text(report_text)
