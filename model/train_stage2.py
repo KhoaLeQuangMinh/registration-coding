@@ -145,9 +145,11 @@ def main() -> None:
             weights = Stage2LossWeights()
 
     train_loader = DataLoader(train_ds, batch_size=min(args.batch_size, len(train_ds)),
-                              shuffle=True, num_workers=args.workers, pin_memory=(device.type == "cuda"))
+                              shuffle=True, num_workers=args.workers, persistent_workers=(args.workers > 0),
+                              pin_memory=(device.type == "cuda"))
     val_loader = DataLoader(val_ds, batch_size=min(args.batch_size, len(val_ds)),
-                            shuffle=False, num_workers=args.workers, pin_memory=(device.type == "cuda"))
+                            shuffle=False, num_workers=args.workers, persistent_workers=(args.workers > 0),
+                            pin_memory=(device.type == "cuda"))
 
     model = PivotsSurfaceDecoder().to(device)
     criterion = Stage2DeformLoss(weights).to(device)

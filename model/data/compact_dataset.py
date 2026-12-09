@@ -112,9 +112,10 @@ class CompactDeformDataset(Dataset):
                             continue
                 self.samples.append(p)
 
-        # Cache shared per-case and per-deformation arrays in RAM (tiny: ~10 cases, ~10 defs -> < 20 MB)
+        # Cache shared per-case, per-deformation, and per-sample cleaned FPS arrays in RAM
         self._cases: dict[str, dict[str, np.ndarray]] = {}
         self._defs: dict[int, dict[str, np.ndarray]] = {}
+        self._sample_cache: dict[int, dict[str, Any]] = {}
 
     def _get_case(self, case: str) -> dict[str, np.ndarray]:
         if case not in self._cases:
@@ -128,6 +129,34 @@ class CompactDeformDataset(Dataset):
                 self._defs[k] = {f: d[f] for f in d.files}
         return self._defs[k]
 
+    def _get_sample(self, i: int) -> dict[str, Any]:
+        """Load, clean (dedup -> SOR), and FPS-subsample once per sample (FPS is similarity-invariant)."""
+        if i not in self._sample_cache:
+            with np.load(self.samples[i], allow_pickle=False) as s:
+                sample_idx = int(s["index"])
+                case = str(s["case"])
+                def_k = int(s["deformation_k"])
+                cloud_raw = s["cloud"].astype(np.float64)
+                R_true = s["R_true"].astype(np.float64)
+                t_true = s["t_true"].astype(np.float64)
+                sigma_true = float(s["sigma_true"])
+                visible_dense = s["visible"].astype(bool)
+            cloud_clean = clean_cloud(cloud_raw, k=20, std_ratio=2.0)
+            q_ref = (cloud_clean / max(sigma_true, 1e-6) - t_true[None, :]) @ R_true
+            fps_idx, _ = farthest_point_sample_np(q_ref, self.n_cloud, anchor_origin=True)
+            self._sample_cache[i] = {
+                "index": sample_idx,
+                "case": case,
+                "def_k": def_k,
+                "cloud_fps_cam": cloud_clean[fps_idx].astype(np.float64),
+                "n_clean_cloud": int(len(cloud_clean)),
+                "R_true": R_true,
+                "t_true": t_true,
+                "sigma_true": sigma_true,
+                "visible_dense": visible_dense,
+            }
+        return self._sample_cache[i]
+
     def __len__(self) -> int:
         return len(self.samples)
 
@@ -138,15 +167,16 @@ class CompactDeformDataset(Dataset):
         else:
             rng = np.random.default_rng([self.seed, 100_003, i])
 
-        with np.load(self.samples[i], allow_pickle=False) as s:
-            sample_idx = int(s["index"])
-            case = str(s["case"])
-            def_k = int(s["deformation_k"])
-            cloud_raw = s["cloud"].astype(np.float64)
-            R_true = s["R_true"].astype(np.float64)
-            t_true = s["t_true"].astype(np.float64)
-            sigma_true = float(s["sigma_true"])
-            visible_dense = s["visible"].astype(bool)
+        sc = self._get_sample(i)
+        sample_idx = sc["index"]
+        case = sc["case"]
+        def_k = sc["def_k"]
+        cloud_fps_cam = sc["cloud_fps_cam"].copy()
+        n_clean_cloud = sc["n_clean_cloud"]
+        R_true = sc["R_true"].copy()
+        t_true = sc["t_true"].copy()
+        sigma_true = sc["sigma_true"]
+        visible_dense = sc["visible_dense"]
 
         c = self._get_case(case)
         d = self._get_def(def_k)
@@ -171,12 +201,9 @@ class CompactDeformDataset(Dataset):
         d_shape_true = z_clean - x_clean
         visible = visible_dense[sel].copy()
 
-        # Shared cloud cleaning (MODEL_PLAN.md §4.1): dedup -> SOR
-        cloud_clean = clean_cloud(cloud_raw, k=20, std_ratio=2.0)
-
         # Augmentation (MODEL_IO.md §6): preop-side rotation Q + +-1 mm noise; NO scale augmentation
         x_in = x_clean.copy()
-        cloud_in = cloud_clean.copy()
+        c_raw_fps = cloud_fps_cam.copy()
         if self.augment:
             euler = np.clip(rng.normal(0.0, 0.06, size=3), -0.18, 0.18)
             Q = Rotation.from_euler("zyx", euler).as_matrix()
@@ -187,7 +214,7 @@ class CompactDeformDataset(Dataset):
             R_true = R_true @ Q.T
             # Add +-1 mm uniform jitter to network inputs only (targets stay clean)
             x_in = x_clean + (rng.random(x_clean.shape) - 0.5) * 0.002
-            cloud_in = cloud_in + (rng.random(cloud_in.shape) - 0.5) * 0.002
+            c_raw_fps = c_raw_fps + (rng.random(c_raw_fps.shape) - 0.5) * 0.002
 
         # Stage 1 outputs (cached predictions, or ground truth + calibrated noise)
         if self.cached_stage1 is not None and sample_idx in self.cached_stage1:
@@ -210,12 +237,9 @@ class CompactDeformDataset(Dataset):
                     dt = np.clip(dt, -self.pose_noise.trans_mm * 1e-3, self.pose_noise.trans_mm * 1e-3)
                     t_hat = t_true + dt
 
-        # Bridge (MODEL_PLAN.md §4.4): rescale about lens -> CT frame -> deterministic FPS to N_c
-        c_corr_all = cloud_in / max(sigma_hat, 1e-6)
-        q_all = (c_corr_all - t_hat[None, :]) @ R_hat
-        _, q_fps = farthest_point_sample_np(q_all, self.n_cloud, anchor_origin=True)
-        # Also keep matching camera-frame FPS cloud (for Stage 1 scale head / diagnostics)
-        _, c_raw_fps = farthest_point_sample_np(cloud_in, self.n_cloud, anchor_origin=False)
+        # Bridge (MODEL_PLAN.md §4.4): rescale about lens -> CT frame
+        c_corr_fps = c_raw_fps / max(sigma_hat, 1e-6)
+        q_fps = (c_corr_fps - t_hat[None, :]) @ R_hat
 
         # Ground-truth deformed liver in camera frame, and Stage 2 target displacement in CT frame
         y_cam_true = (z_clean @ R_true.T) + t_true[None, :]
@@ -239,5 +263,5 @@ class CompactDeformDataset(Dataset):
             "R_true": torch.from_numpy(R_true.astype(np.float32)),
             "t_true": torch.from_numpy(t_true.astype(np.float32)),
             "sigma_true": torch.tensor(sigma_true, dtype=torch.float32),
-            "n_clean_cloud": int(len(cloud_clean)),
+            "n_clean_cloud": n_clean_cloud,
         }
