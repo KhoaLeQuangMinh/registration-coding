@@ -35,6 +35,20 @@ def count_groups(edges: np.ndarray) -> int:
     return connected_components(graph, directed=False)[0]
 
 
+def hole_perimeters(vertices: np.ndarray, faces: np.ndarray) -> list[float]:
+    """Length of each hole's rim, longest first (in the vertices' units). A closed surface has none."""
+    rims = boundary_edges(faces)
+    if len(rims) == 0:
+        return []
+    used, local = np.unique(rims, return_inverse=True)
+    local = local.reshape(-1, 2)
+    graph = coo_matrix((np.ones(len(local)), (local[:, 0], local[:, 1])), shape=(len(used), len(used)))
+    _, hole_of_vertex = connected_components(graph, directed=False)
+    lengths = np.linalg.norm(vertices[rims[:, 0]] - vertices[rims[:, 1]], axis=1)
+    perimeters = np.bincount(hole_of_vertex[local[:, 0]], weights=lengths)
+    return sorted(perimeters.tolist(), reverse=True)
+
+
 def count_pieces(faces: np.ndarray) -> int:
     """Number of separate pieces: groups of triangles connected through shared vertices."""
     return count_groups(faces[:, [0, 1, 1, 2]].reshape(-1, 2))

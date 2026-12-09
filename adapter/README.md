@@ -46,8 +46,24 @@ folder it did not make):
 |---|---|---|
 | source | `load(cases) -> meshes` | `mesh_files`: files found by a path pattern with a `{case}` placeholder |
 | step | `apply(mesh) -> mesh` | `validate`: runs checks; `on_fail: warn` records, `error` stops the case |
+| | | `fill_holes`: patches holes (pymeshfix), no vertex moves; refuses holes above `max_hole_perimeter_mm` |
+| | | `orient`: rotation given as where each axis goes, e.g. `{x: +x, y: -z, z: +y}`; rejects mirroring |
 | check | `measure(mesh) -> CheckResult` | `closed`, `one_piece`, `extent` (size within limits: catches unit mistakes) |
+| | | `self_intersections`: share of triangles cutting through others (open3d), with a `max_fraction` |
 | target | `write(mesh) -> path` | `nonrigid_pipeline`: `<case>/<name>.vtp` in mm |
+
+## The P2I-LReg livers (`configs/p2ilreg_liver.yaml`, 2026-11-27)
+
+| Liver | As given | After |
+|---|---|---|
+| 01 | 1 hole (rim 365 mm) | closed, 232 × 133 × 145 mm |
+| 06 | 1 hole (rim 74 mm) | closed, 240 × 137 × 182 mm |
+| 10, 11 | closed | unchanged apart from the rotation |
+
+All four have 5-6% self-intersecting triangles (folds from the reconstruction). They are recorded, not repaired:
+the pipeline rebuilds the surface in Blender before meshing. The source frame is the CT patient frame (x = left,
+y = back, z = head), checked against the dataset's 9000 synthetic laparoscope positions (all at y < 0, the front).
+After `orient`, the front faces +z and gravity (-z) pulls towards the patient's back.
 
 ## Add a part
 

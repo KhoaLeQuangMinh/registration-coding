@@ -1,8 +1,7 @@
-# P2I-LReg CT livers -> nonrigid-data-generation-pipeline (run_nonrigid.py --mesh_source_folder <out>/meshes)
+# P2I-LReg CT livers -> nonrigid-data-generation-pipeline
 #
-# Run from the repository root:  python -m adapter adapter/configs/p2ilreg_liver.yaml [--cases 01]
-#
-# Status: report only. The fixes (fill_holes, orient), a second validate and the target are added next.
+# Run from the repository root:   python -m adapter adapter/configs/p2ilreg_liver.yaml [--cases 01]
+# Then, in the pipeline repo:      python3 src/run_nonrigid.py --mesh_source_folder <this out>/meshes ...
 
 out: dataset/adapter_out/p2ilreg_liver
 
@@ -11,12 +10,34 @@ source:
   pattern: dataset/liver-registration/{case}/model/reconstructed_mesh_world_m.obj
   units: m
   name: liver
+  # Axes (CT patient frame, DICOM "LPS"): x = patient's left, y = back, z = head.
+  # Checked 2026-11-27: all 9000 synthetic laparoscope positions lie at y < 0 (the front), and the liver's bulk
+  # lies towards -x (the patient's right) in 3 of 4 livers.
 
 steps:
   - type: validate
     label: as given
-    on_fail: warn               # the CT meshes are known to have holes: record it, do not stop
+    on_fail: warn                    # record the problems; the next steps fix them
+    checks:
+      - closed                       # 01 and 06 have one hole each
+      - one_piece
+      - {type: extent, min_m: 0.10, max_m: 0.35}        # a liver is ~15-25 cm; catches unit mistakes
+      - {type: self_intersections, max_fraction: 0.10}  # 5-6% on every liver (reconstruction folds). Not repaired:
+                                                         # the pipeline remeshes the surface in Blender anyway
+
+  - type: fill_holes
+    max_hole_perimeter_mm: 500       # 01's hole rim is ~365 mm (jagged); refuse anything much larger
+
+  - type: orient                     # the pipeline's gravity is -z: a patient lying on their back
+    axes: {x: +x, y: -z, z: +y}      # back (+y) -> down (-z), head (+z) -> +y, front -> up (+z)
+
+  - type: validate
+    label: ready
+    on_fail: error                   # nothing is written unless these pass
     checks:
       - closed
       - one_piece
-      - {type: extent, min_m: 0.10, max_m: 0.35}   # a liver is ~15-25 cm; catches unit mistakes
+      - {type: extent, min_m: 0.10, max_m: 0.35}
+
+target:
+  type: nonrigid_pipeline            # meshes/<case>/liver.vtp, in mm (the pipeline multiplies by 1e-3)
