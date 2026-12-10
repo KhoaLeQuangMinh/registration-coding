@@ -88,11 +88,11 @@ def run_eval_subset(
             item = ds[i]
             p_xyz = item["preop_xyz"].unsqueeze(0).to(device)
             p_nrm = item["preop_normals"].unsqueeze(0).to(device)
-            q_xyz = item["q_cloud"].unsqueeze(0).to(device)
+            q_xyz = item["cloud_ct"].unsqueeze(0).to(device)
             d_pred = decoder(p_xyz, p_nrm, q_xyz)["pred_disp"][0].cpu().numpy().astype(np.float64)
 
             x = item["preop_xyz"].numpy().astype(np.float64)
-            y_gt = item["y_true_cam"].numpy().astype(np.float64)
+            y_gt = item["y_cam_true"].numpy().astype(np.float64)
             vis = item["visible"].numpy().astype(bool)
             R_hat = item["R_hat"].numpy().astype(np.float64)
             t_hat = item["t_hat"].numpy().astype(np.float64)
@@ -100,7 +100,7 @@ def run_eval_subset(
             t_true = item["t_true"].numpy().astype(np.float64)
             sig_hat = float(item["sigma_hat"])
             sig_true = float(item["sigma_true"])
-            cloud_corr = item["cloud_corr_cam"].numpy().astype(np.float64)
+            cloud_corr = item["cloud_cam"].numpy().astype(np.float64) / max(sig_hat, 1e-6)
 
             y_rigid = x @ R_hat.T + t_hat[None, :]
             y_def = (x + d_pred) @ R_hat.T + t_hat[None, :]
@@ -111,7 +111,7 @@ def run_eval_subset(
             disp_true = np.linalg.norm(item["d_shape_true"].numpy(), axis=1) * 1000.0
 
             # Load full mesh + camera K for 2D projection
-            sample_idx = int(item["sample_index"])
+            sample_idx = int(item["index"])
             case = str(item["case"])
             c_dict = ds._get_case(case)
             with np.load(ds.samples[i], allow_pickle=False) as s_npz:
