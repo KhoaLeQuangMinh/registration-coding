@@ -18,6 +18,7 @@ from PIL import Image
 
 from model.data.cleaning import clean_cloud, farthest_point_sample_np
 from model.eval_p2ilreg import (
+    dice_p2i_pct,
     read_obj_mesh,
     read_ply_xyz,
     render_silhouette_union,
@@ -25,6 +26,21 @@ from model.eval_p2ilreg import (
     vertex_normals,
 )
 from model.nets.pivots_decoder import PivotsSurfaceDecoder
+
+
+def fast_dice_approx(verts_cam: np.ndarray, faces: np.ndarray, mask: np.ndarray, K: np.ndarray) -> float:
+    """Fast 1/4-res Dice for ranking all 92 frames quickly (exact full-res is computed on selected frames)."""
+    h, w = mask.shape
+    sh, sw = max(64, h // 4), max(64, w // 4)
+    sx, sy = sw / float(w), sh / float(h)
+    Ks = K.copy()
+    Ks[0, 0] *= sx; Ks[0, 2] *= sx
+    Ks[1, 1] *= sy; Ks[1, 2] *= sy
+    mask_s = cv2.resize(mask.astype(np.uint8), (sw, sh), interpolation=cv2.INTER_NEAREST) > 0
+    # Subsample faces if very dense only for ranking; exact full faces are used for picked frames
+    f_sub = faces[:: max(1, len(faces) // 8000)]
+    sil = render_silhouette_union(verts_cam, f_sub, Ks, sh, sw)
+    return dice_p2i_pct(sil, mask_s)
 
 
 def render_shaded_overlay(
@@ -172,12 +188,12 @@ def main() -> None:
                 q_t = torch.from_numpy(q_1024.astype(np.float32)).unsqueeze(0).to(device)
 
                 verts_rigid = verts_ct @ R_hat.T + t_hat[None, :]
-                r_score = score_prediction(verts_rigid, faces, cloud_corr, mask, K)
+                r_approx = fast_dice_approx(verts_rigid, faces, mask, K)
 
                 d_2500 = decoder(p_xyz_t, p_nrm_t, q_t)["pred_disp"]
                 d_full = PivotsSurfaceDecoder.interpolate_to_points(p_xyz_t, d_2500, all_xyz_t, k=4)[0].cpu().numpy()
                 verts_def = (verts_ct + d_full) @ R_hat.T + t_hat[None, :]
-                o_score = score_prediction(verts_def, faces, cloud_corr, mask, K)
+                o_approx = fast_dice_approx(verts_def, faces, mask, K)
                 disp_mm = np.linalg.norm(d_full, axis=1) * 1000.0
 
                 records.append(
@@ -191,16 +207,17 @@ def main() -> None:
                         "verts_rigid": verts_rigid,
                         "verts_def": verts_def,
                         "cloud_corr": cloud_corr,
-                        "r_score": r_score,
-                        "o_score": o_score,
+                        "r_approx": r_approx,
+                        "o_approx": o_approx,
                         "disp_mean_mm": float(disp_mm.mean()),
                         "disp_max_mm": float(disp_mm.max()),
                         "sigma_hat": sigma_hat,
                     }
                 )
+            print(f"Scanned patient {pdir.name} (total frames={len(records)})", flush=True)
 
     # Pick diverse representative frames from distinct patients where possible: 2 strong, 2 median, 2 hard
-    records_sorted = sorted(records, key=lambda r: r["o_score"]["dice_p2i"], reverse=True)
+    records_sorted = sorted(records, key=lambda r: r["o_approx"], reverse=True)
     n = len(records_sorted)
     picked: List[Tuple[str, Dict[str, Any]]] = []
     used_patients = set()
@@ -222,14 +239,19 @@ def main() -> None:
                     return
 
     per_bucket = max(1, args.n_rows // 3)
-    # 2 strong (top 15%, preferring frames where Stage 2 also improved Dice or CD)
-    top_cands = sorted(records_sorted[: max(12, n // 6)], key=lambda r: (r["o_score"]["dice_p2i"] - r["r_score"]["dice_p2i"]), reverse=True)
+    # 2 strong (top 15%, preferring frames where Stage 2 also improved Dice)
+    top_cands = sorted(records_sorted[: max(12, n // 6)], key=lambda r: (r["o_approx"] - r["r_approx"]), reverse=True)
     _pick_from(top_cands, "Strong", per_bucket)
     # 2 typical / median
     mid_start = max(0, n // 2 - 8)
     _pick_from(records_sorted[mid_start : mid_start + 16], "Median", per_bucket)
     # 2 hard / challenging (bottom 15%)
     _pick_from(list(reversed(records_sorted[-max(12, n // 6) :])), "Hard", per_bucket)
+
+    # Compute EXACT full-resolution Dice & CD metrics on the selected frames
+    for _, rec in picked:
+        rec["r_score"] = score_prediction(rec["verts_rigid"], rec["faces"], rec["cloud_corr"], rec["mask"], rec["K"])
+        rec["o_score"] = score_prediction(rec["verts_def"], rec["faces"], rec["cloud_corr"], rec["mask"], rec["K"])
 
     n_rows = len(picked)
     fig, axes = plt.subplots(n_rows, 4, figsize=(21, 3.8 * n_rows), dpi=150)
