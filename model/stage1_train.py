@@ -43,6 +43,7 @@ if str(SELF_P2IR_ROOT) not in sys.path:
 from configs.models import architectures  # noqa: E402
 from datasets.dataloader import batch_grid_subsampling_kpconv, batch_neighbors_kpconv  # noqa: E402
 from datasets.dataset_utils import multual_nn_correspondence  # noqa: E402
+from lib.loss import MatchMotionLoss  # noqa: E402
 from models.lepard.lepard import Pipeline  # noqa: E402
 
 from model.data.cleaning import clean_cloud, farthest_point_sample_np  # noqa: E402
@@ -70,6 +71,8 @@ def load_lepard_config(config_path: Path) -> edict:
     cfg = edict(cfg)
     cfg.dataset = "syn"
     cfg.kpfcn_config.architecture = architectures["syn"]
+    # Tighter mutual-NN coarse match radius (15 mm ~ 3.5x the 4 mm coarse grid) prevents far boundary outliers
+    cfg.kpfcn_config.coarse_match_radius = 0.015
     # Keep Procrustes numerically safe on small pilots
     cfg.coarse_transformer.procrustes.max_condition_num = 30
     return cfg
@@ -299,7 +302,8 @@ def build_kpconv_batch(
             t_gt = trn_list[entry_id].reshape(1, 3)
             s_wrapped = c_src_def @ R_gt.T + t_gt
             cm = multual_nn_correspondence(s_wrapped, c_tgt, search_radius=float(kpfcn_cfg.coarse_match_radius))
-            coarse_matches.append(torch.from_numpy(cm))
+            cm_t = torch.from_numpy(cm).long() if cm.size > 0 else torch.zeros((2, 0), dtype=torch.long)
+            coarse_matches.append(cm_t)
         accumu += n_s + n_t
 
     out: Dict[str, Any] = {
@@ -337,54 +341,44 @@ def move_batch_to_device(batch: Dict[str, Any], device: torch.device) -> Dict[st
     return out
 
 
-def focal_match_and_pose_loss(
+def compute_match_loss_and_metrics(
     pred: Dict[str, Any],
-    focal_alpha: float = 0.25,
-    focal_gamma: float = 2.0,
-) -> Dict[str, torch.Tensor]:
-    """Stage 1 losses (MODEL_PLAN.md §5): focal matching loss + pose point-distance loss."""
-    conf = pred["conf_matrix_pred"]                                    # (B, N_s, N_t)
-    b_size, n_s, n_t = conf.shape
-    gt_mat = torch.zeros_like(conf)
-    for b_i, cm in enumerate(pred["coarse_matches"]):
-        if cm.numel() > 0:
-            gt_mat[b_i, cm[0].long(), cm[1].long()] = 1.0
-
-    # Focal loss on dual-softmax confidence matrix (same formulation as Lepard MatchMotionLoss)
-    conf_c = conf.clamp(1e-6, 1.0 - 1e-6)
-    pos_mask = gt_mat > 0.5
-    neg_mask = ~pos_mask
-    n_pos = pos_mask.float().sum().clamp_min(1.0)
-    pos_loss = -focal_alpha * ((1.0 - conf_c) ** focal_gamma) * torch.log(conf_c) * pos_mask.float()
-    neg_loss = -(1.0 - focal_alpha) * (conf_c ** focal_gamma) * torch.log(1.0 - conf_c) * neg_mask.float()
-    loss_match = (pos_loss.sum() + neg_loss.sum()) / n_pos
-
-    # Pose point loss: mean ||(R_pred x + t_pred) - (R_true x + t_true)|| over preop points (m)
-    R_pred = pred["R_s2t_pred"]                                        # (B, 3, 3)
-    t_pred = pred["t_s2t_pred"]                                        # (B, 3, 1)
-    R_gt = pred["batched_rot"]                                         # (B, 3, 3)
-    t_gt = pred["batched_trn"]                                         # (B, 3, 1)
-    src = pred["batched_src_pcd"]                                      # (B, N, 3)
-    p_pred = torch.bmm(src, R_pred.transpose(1, 2)) + t_pred.transpose(1, 2)
-    p_gt = torch.bmm(src, R_gt.transpose(1, 2)) + t_gt.transpose(1, 2)
-    loss_pose = torch.sqrt(((p_pred - p_gt) ** 2).sum(dim=-1) + 1e-12).mean()
-
-    total = loss_match + 10.0 * loss_pose                              # pose in m -> *10 balances focal loss
-    return {"total": total, "match": loss_match, "pose_mm": loss_pose * 1000.0}
+    criterion: MatchMotionLoss,
+) -> Dict[str, Any]:
+    """Use Self-P2IR's exact MatchMotionLoss (dual-softmax positive-only focal loss + position_layers)."""
+    loss_info = criterion(pred)
+    with torch.no_grad():
+        R_pred = pred["R_s2t_pred"]
+        t_pred = pred["t_s2t_pred"]
+        R_gt = pred["batched_rot"]
+        t_gt = pred["batched_trn"]
+        src = pred["batched_src_pcd"]
+        p_pred = torch.bmm(src, R_pred.transpose(1, 2)) + t_pred.transpose(1, 2)
+        p_gt = torch.bmm(src, R_gt.transpose(1, 2)) + t_gt.transpose(1, 2)
+        pose_mm = torch.sqrt(((p_pred - p_gt) ** 2).sum(dim=-1) + 1e-12).mean() * 1000.0
+    return {
+        "total": loss_info["rigid_loss"],
+        "focal": loss_info["focal_coarse"],
+        "recall": loss_info["recall_coarse"],
+        "precision": loss_info["precision_coarse"],
+        "pose_mm": pose_mm,
+    }
 
 
 def evaluate_stage1_on_records(
     records: List[Dict[str, Any]],
     cases: Dict[str, Dict[str, np.ndarray]],
-    scale_head: ScaleHead,
+    scale_head: Optional[ScaleHead],
     posenet: Pipeline,
     lepard_cfg: edict,
     neighborhood_limits: List[int],
     n_pts: int,
     device: torch.device,
+    use_true_sigma: bool = False,
 ) -> Tuple[Dict[int, Dict[str, Any]], Dict[str, float]]:
     """Run frozen Stage 1 (ScaleHead + Lepard) on compact records and return cached predictions + metrics."""
-    scale_head.eval()
+    if scale_head is not None:
+        scale_head.eval()
     posenet.eval()
     rng = np.random.default_rng(0)
     preds: Dict[int, Dict[str, Any]] = {}
@@ -394,11 +388,14 @@ def evaluate_stage1_on_records(
         for rec in records:
             c_case = cases[rec["case"]]
             preop_full = sample_fixed_points(c_case["dense_points"].astype(np.float32), n_pts, rng)
-            preop_1024 = preop_full[:1024]
-            c_1024 = torch.from_numpy(rec["cloud_1024"]).unsqueeze(0).to(device)
-            p_1024 = torch.from_numpy(preop_1024).unsqueeze(0).to(device)
-            s_out = scale_head(c_1024, p_1024)
-            sigma_hat = float(s_out["sigma"].item())
+            if use_true_sigma or scale_head is None:
+                sigma_hat = float(rec["sigma_true"])
+            else:
+                preop_1024 = preop_full[:1024]
+                c_1024 = torch.from_numpy(rec["cloud_1024"]).unsqueeze(0).to(device)
+                p_1024 = torch.from_numpy(preop_1024).unsqueeze(0).to(device)
+                s_out = scale_head(c_1024, p_1024)
+                sigma_hat = float(s_out["sigma"].item())
 
             cloud_full = sample_fixed_points(rec["cloud_clean"], n_pts, rng)
             cloud_corr = (cloud_full / max(sigma_hat, 1e-6)).astype(np.float32)
@@ -510,6 +507,8 @@ def cache_stage1_on_p2ilreg(
 
 def main() -> None:
     ap = argparse.ArgumentParser()
+    ap.add_argument("--mode", choices=["train", "overfit"], default="train")
+    ap.add_argument("--overfit-n", type=int, default=16)
     ap.add_argument("--data", type=Path, required=True)
     ap.add_argument("--real", type=Path, default=None)
     ap.add_argument("--out", type=Path, required=True)
@@ -518,7 +517,7 @@ def main() -> None:
     ap.add_argument("--scale-epochs", type=int, default=120)
     ap.add_argument("--rigid-epochs", type=int, default=40)
     ap.add_argument("--batch-size", type=int, default=2)
-    ap.add_argument("--lr", type=float, default=5e-4)
+    ap.add_argument("--lr", type=float, default=1e-4)
     ap.add_argument("--seed", type=int, default=0)
     ap.add_argument("--device", type=str, default="cuda:0")
     args = ap.parse_args()
@@ -529,42 +528,48 @@ def main() -> None:
 
     print("Loading compact dataset into RAM...", flush=True)
     samples, cases, defs = load_compact_records(args.data)
-    all_cases = sorted(cases.keys())
-    rng_split = np.random.default_rng(args.seed)
-    perm = list(rng_split.permutation(all_cases))
-    val_case_set = set(sorted(perm[: args.val_cases]))
-    train_case_set = set(sorted(perm[args.val_cases :]))
-    train_samples = [s for s in samples if s["case"] in train_case_set]
-    val_samples = [s for s in samples if s["case"] in val_case_set]
-    print(f"Stage 1 split | train={len(train_samples)} ({sorted(train_case_set)}) | val={len(val_samples)} ({sorted(val_case_set)})", flush=True)
 
-    # --- 1A. Train ScaleHead + scalars-only baseline ---
-    print("\n=== Stage 1A: Training ScaleHead (full + scalars-only baseline) ===", flush=True)
-    _, scalar_metrics = train_scale_head(train_samples, val_samples, cases, device,
-                                         epochs=args.scale_epochs, scalars_only=True, seed=args.seed)
-    scale_head, scale_metrics = train_scale_head(train_samples, val_samples, cases, device,
-                                                 epochs=args.scale_epochs, scalars_only=False, seed=args.seed)
-    print("ScaleHead (scalars only):", json.dumps(scalar_metrics), flush=True)
-    print("ScaleHead (PointNet+scalars):", json.dumps(scale_metrics), flush=True)
-    torch.save(scale_head.state_dict(), args.out / "scale_head.pt")
+    if args.mode == "overfit":
+        train_samples = samples[: args.overfit_n]
+        val_samples = train_samples
+        train_case_set = {s["case"] for s in train_samples}
+        val_case_set = train_case_set
+        scale_head = None
+        scalar_metrics, scale_metrics = {}, {}
+        print(f"Stage 1B OVERFIT mode | n={len(train_samples)} samples ({sorted(train_case_set)})", flush=True)
+    else:
+        all_cases = sorted(cases.keys())
+        rng_split = np.random.default_rng(args.seed)
+        perm = list(rng_split.permutation(all_cases))
+        val_case_set = set(sorted(perm[: args.val_cases]))
+        train_case_set = set(sorted(perm[args.val_cases :]))
+        train_samples = [s for s in samples if s["case"] in train_case_set]
+        val_samples = [s for s in samples if s["case"] in val_case_set]
+        print(f"Stage 1 split | train={len(train_samples)} ({sorted(train_case_set)}) | val={len(val_samples)} ({sorted(val_case_set)})", flush=True)
 
-    # Precompute frozen ScaleHead sigma_hat for Stage 1B KPConv grid building
-    scale_head.eval()
-    rng_init = np.random.default_rng(args.seed)
-    case_preop_1024 = {k: sample_fixed_points(v["dense_points"].astype(np.float32), 1024, rng_init) for k, v in cases.items()}
-    pred_sigma_map: Dict[int, float] = {}
-    with torch.no_grad():
-        for rec in samples:
-            c_1024 = torch.from_numpy(rec["cloud_1024"]).unsqueeze(0).to(device)
-            p_1024 = torch.from_numpy(case_preop_1024[rec["case"]]).unsqueeze(0).to(device)
-            pred_sigma_map[rec["index"]] = float(scale_head(c_1024, p_1024)["sigma"].item())
+        # --- 1A. Train ScaleHead + scalars-only baseline ---
+        print("\n=== Stage 1A: Training ScaleHead (full + scalars-only baseline) ===", flush=True)
+        _, scalar_metrics = train_scale_head(train_samples, val_samples, cases, device,
+                                             epochs=args.scale_epochs, scalars_only=True, seed=args.seed)
+        scale_head, scale_metrics = train_scale_head(train_samples, val_samples, cases, device,
+                                                     epochs=args.scale_epochs, scalars_only=False, seed=args.seed)
+        print("ScaleHead (scalars only):", json.dumps(scalar_metrics), flush=True)
+        print("ScaleHead (PointNet+scalars):", json.dumps(scale_metrics), flush=True)
+        torch.save(scale_head.state_dict(), args.out / "scale_head.pt")
 
-    # --- 1B. Train Lepard Rigid Matcher FROM SCRATCH ---
+    # --- 1B. Train Lepard Rigid Matcher FROM SCRATCH using Self-P2IR's exact MatchMotionLoss ---
     print("\n=== Stage 1B: Training Lepard Rigid Matcher from scratch ===", flush=True)
     lepard_cfg = load_lepard_config(SELF_P2IR_ROOT / "configs/train/main_config.yaml")
     posenet = Pipeline(lepard_cfg).to(device)
+    criterion = MatchMotionLoss(lepard_cfg["train_loss"])
     n_params = sum(p.numel() for p in posenet.parameters()) / 1e6
-    print(f"Lepard Pipeline params: {n_params:.2f}M (random init, trained from scratch)", flush=True)
+    print(
+        f"Lepard Pipeline params: {n_params:.2f}M (random init) | "
+        f"loss=MatchMotionLoss(match_type={lepard_cfg['train_loss']['match_type']}, "
+        f"motion_weight={lepard_cfg['train_loss']['motion_weight']}, "
+        f"coarse_match_radius={lepard_cfg.kpfcn_config.coarse_match_radius}m) | lr={args.lr}",
+        flush=True,
+    )
 
     # Calibrated KPConv neighborhood limits for our 1/2/4/8 mm liver grids
     neighborhood_limits = [38, 36, 36, 38]
@@ -591,7 +596,7 @@ def main() -> None:
         posenet.train()
         rng = np.random.default_rng(args.seed * 1000 + ep)
         order = rng.permutation(len(train_samples))
-        tr_loss_sum, tr_match_sum, tr_pose_sum, n_batches = 0.0, 0.0, 0.0, 0
+        tr_loss_sum, tr_rec_sum, tr_prec_sum, tr_pose_sum, n_batches = 0.0, 0.0, 0.0, 0.0, 0
 
         for start in range(0, len(order), args.batch_size):
             batch_recs = [train_samples[int(i)] for i in order[start : start + args.batch_size]]
@@ -600,25 +605,34 @@ def main() -> None:
                 c = cases[rec["case"]]
                 x_all = c["dense_points"].astype(np.float32)
                 z_all = def_dense_z[rec["def_k"]]
-                sel = rng.choice(len(x_all), size=min(args.n_pts, len(x_all)), replace=False)
-                x_s = x_all[sel].copy()
-                z_s = z_all[sel].copy()
-                R_gt = rec["R_true"].astype(np.float64).copy()
-                t_gt = rec["t_true"].astype(np.float64).copy()
+                if args.mode == "overfit":
+                    rng_det = np.random.default_rng(rec["index"])
+                    sel = rng_det.choice(len(x_all), size=min(args.n_pts, len(x_all)), replace=False)
+                    x_in = x_all[sel].copy()
+                    z_s = z_all[sel].copy()
+                    R_gt = rec["R_true"].astype(np.float64).copy()
+                    t_gt = rec["t_true"].astype(np.float64).copy()
+                    c_raw = sample_fixed_points(rec["cloud_clean"], args.n_pts, rng_det)
+                    c_corr = (c_raw / max(rec["sigma_true"], 1e-6)).astype(np.float32)
+                else:
+                    sel = rng.choice(len(x_all), size=min(args.n_pts, len(x_all)), replace=False)
+                    x_s = x_all[sel].copy()
+                    z_s = z_all[sel].copy()
+                    R_gt = rec["R_true"].astype(np.float64).copy()
+                    t_gt = rec["t_true"].astype(np.float64).copy()
 
-                # Preop-side rotation Q + +-1 mm jitter (MODEL_IO §6)
-                euler = np.clip(rng.normal(0.0, 0.06, size=3), -0.18, 0.18)
-                Q = Rotation.from_euler("zyx", euler).as_matrix()
-                x_s = (x_s @ Q.T).astype(np.float32)
-                z_s = (z_s @ Q.T).astype(np.float32)
-                R_gt = R_gt @ Q.T
-                x_in = x_s + ((rng.random(x_s.shape) - 0.5) * 0.002).astype(np.float32)
+                    # Preop-side rotation Q + +-1 mm jitter (MODEL_IO §6, NO scale aug)
+                    euler = np.clip(rng.normal(0.0, 0.06, size=3), -0.18, 0.18)
+                    Q = Rotation.from_euler("zyx", euler).as_matrix()
+                    x_s = (x_s @ Q.T).astype(np.float32)
+                    z_s = (z_s @ Q.T).astype(np.float32)
+                    R_gt = R_gt @ Q.T
+                    x_in = x_s + ((rng.random(x_s.shape) - 0.5) * 0.002).astype(np.float32)
 
-                # Scale-corrected cloud using Stage 1A sigma_hat (with +-1 mm jitter)
-                c_raw = sample_fixed_points(rec["cloud_clean"], args.n_pts, rng)
-                c_raw = c_raw + ((rng.random(c_raw.shape) - 0.5) * 0.002).astype(np.float32)
-                sigma_use = pred_sigma_map[rec["index"]]
-                c_corr = (c_raw / max(sigma_use, 1e-6)).astype(np.float32)
+                    # Use sigma_true during Stage 1B training so GT correspondences are exact
+                    c_raw = sample_fixed_points(rec["cloud_clean"], args.n_pts, rng)
+                    c_raw = c_raw + ((rng.random(c_raw.shape) - 0.5) * 0.002).astype(np.float32)
+                    c_corr = (c_raw / max(rec["sigma_true"], 1e-6)).astype(np.float32)
 
                 src_list.append(x_in)
                 tgt_list.append(c_corr)
@@ -630,7 +644,7 @@ def main() -> None:
                                        rot_list=rot_list, trn_list=trn_list, src_deformed_list=def_list)
             batch = move_batch_to_device(batch, device)
             pred = posenet(batch)
-            losses = focal_match_and_pose_loss(pred)
+            losses = compute_match_loss_and_metrics(pred, criterion)
 
             optimizer.zero_grad()
             losses["total"].backward()
@@ -638,27 +652,57 @@ def main() -> None:
             optimizer.step()
 
             tr_loss_sum += float(losses["total"].item())
-            tr_match_sum += float(losses["match"].item())
+            tr_rec_sum += float(losses["recall"].item()) if torch.isfinite(losses["recall"]) else 0.0
+            tr_prec_sum += float(losses["precision"].item()) if torch.isfinite(losses["precision"]) else 0.0
             tr_pose_sum += float(losses["pose_mm"].item())
             n_batches += 1
         scheduler.step()
 
-        if ep == 1 or ep % max(1, args.rigid_epochs // 8) == 0 or ep == args.rigid_epochs:
-            _, va_m = evaluate_stage1_on_records(val_samples, cases, scale_head, posenet, lepard_cfg,
-                                                 neighborhood_limits, args.n_pts, device)
-            if va_m["pose_pt_mm"] < best_val_pose:
-                best_val_pose = va_m["pose_pt_mm"]
-                best_state = {k: v.detach().cpu().clone() for k, v in posenet.state_dict().items()}
-            print(
-                f"ep {ep:3d}/{args.rigid_epochs} ({time.time() - t0:5.1f}s) | "
-                f"tr_loss={tr_loss_sum/n_batches:6.2f} match={tr_match_sum/n_batches:5.2f} pose={tr_pose_sum/n_batches:5.1f}mm | "
-                f"val RRE={va_m['rre_deg']:5.1f}deg RTE={va_m['rte_mm']:5.1f}mm pose={va_m['pose_pt_mm']:5.1f}mm scale={va_m['scale_rel_pct']:4.1f}%",
-                flush=True,
+        log_every = max(1, args.rigid_epochs // 10)
+        if ep == 1 or ep % log_every == 0 or ep == args.rigid_epochs:
+            _, va_oracle = evaluate_stage1_on_records(
+                val_samples, cases, None, posenet, lepard_cfg,
+                neighborhood_limits, args.n_pts, device, use_true_sigma=True,
             )
+            if args.mode == "overfit":
+                if va_oracle["pose_pt_mm"] < best_val_pose:
+                    best_val_pose = va_oracle["pose_pt_mm"]
+                    best_state = {k: v.detach().cpu().clone() for k, v in posenet.state_dict().items()}
+                print(
+                    f"ep {ep:3d}/{args.rigid_epochs} ({time.time() - t0:5.1f}s) | "
+                    f"focal={tr_loss_sum/n_batches:5.3f} rec={tr_rec_sum/n_batches:5.3f} prec={tr_prec_sum/n_batches:5.3f} tr_pose={tr_pose_sum/n_batches:5.1f}mm | "
+                    f"eval(16) RRE={va_oracle['rre_deg']:5.1f}deg RTE={va_oracle['rte_mm']:5.1f}mm pose={va_oracle['pose_pt_mm']:5.1f}mm",
+                    flush=True,
+                )
+            else:
+                _, va_m = evaluate_stage1_on_records(
+                    val_samples, cases, scale_head, posenet, lepard_cfg,
+                    neighborhood_limits, args.n_pts, device, use_true_sigma=False,
+                )
+                if va_m["pose_pt_mm"] < best_val_pose:
+                    best_val_pose = va_m["pose_pt_mm"]
+                    best_state = {k: v.detach().cpu().clone() for k, v in posenet.state_dict().items()}
+                print(
+                    f"ep {ep:3d}/{args.rigid_epochs} ({time.time() - t0:5.1f}s) | "
+                    f"focal={tr_loss_sum/n_batches:5.3f} rec={tr_rec_sum/n_batches:5.3f} tr_pose={tr_pose_sum/n_batches:5.1f}mm | "
+                    f"val(sigma_hat) RRE={va_m['rre_deg']:5.1f}deg RTE={va_m['rte_mm']:5.1f}mm pose={va_m['pose_pt_mm']:5.1f}mm | "
+                    f"val(oracle_s) RRE={va_oracle['rre_deg']:5.1f}deg pose={va_oracle['pose_pt_mm']:5.1f}mm",
+                    flush=True,
+                )
 
     if best_state is not None:
         posenet.load_state_dict(best_state)
     torch.save(posenet.state_dict(), args.out / "lepard_posenet.pt")
+
+    if args.mode == "overfit":
+        _, final_m = evaluate_stage1_on_records(
+            train_samples, cases, None, posenet, lepard_cfg,
+            neighborhood_limits, args.n_pts, device, use_true_sigma=True,
+        )
+        summary = {"mode": "overfit", "overfit_n": len(train_samples), "best_eval": final_m}
+        (args.out / "stage1_overfit_summary.json").write_text(json.dumps(summary, indent=2))
+        print("\nSTAGE 1B OVERFIT SUMMARY:", json.dumps(summary, indent=2), flush=True)
+        return
 
     # --- 1C. Cache Stage 1 predictions for pilot100 and P2I-LReg ---
     print("\n=== Stage 1C: Caching frozen predictions ===", flush=True)
@@ -668,6 +712,8 @@ def main() -> None:
                                          neighborhood_limits, args.n_pts, device)
     _, va_m = evaluate_stage1_on_records(val_samples, cases, scale_head, posenet, lepard_cfg,
                                          neighborhood_limits, args.n_pts, device)
+    _, va_oracle_final = evaluate_stage1_on_records(val_samples, cases, None, posenet, lepard_cfg,
+                                                    neighborhood_limits, args.n_pts, device, use_true_sigma=True)
     idxs = sorted(all_preds.keys())
     np.savez_compressed(
         args.out / "stage1_synth_preds.npz",
@@ -689,6 +735,7 @@ def main() -> None:
         "scale_full": scale_metrics,
         "stage1_train": tr_m,
         "stage1_val": va_m,
+        "stage1_val_oracle_sigma": va_oracle_final,
         "stage1_all": all_m,
         "n_cached_synth": len(idxs),
         "n_cached_real": n_real,
