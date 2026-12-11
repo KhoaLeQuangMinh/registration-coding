@@ -115,6 +115,7 @@ def score_prediction(verts_cam: np.ndarray, faces: np.ndarray, cloud_corr: np.nd
         "dice_p2i": dice_p2i_pct(sil_cal, mask),
         "dice_centred": dice_p2i_pct(sil_cen, mask),
         "cd_view_mm": float(d_o2m.mean() * 1000.0),
+        "cd_sym_mm": float(0.5 * (d_o2m.mean() + d_m2o.mean()) * 1000.0),
         "cd_p2i": float(1000.0 * (float((d_o2m ** 2).mean()) + float((d_m2o ** 2).mean()))),
     }
 
@@ -213,7 +214,7 @@ def main() -> None:
 
     def _agg(rows: List[Dict]) -> Dict[str, str]:
         out = {}
-        for k in ("dice_p2i", "dice_centred", "cd_view_mm", "cd_p2i"):
+        for k in ("dice_p2i", "dice_centred", "cd_view_mm", "cd_sym_mm", "cd_p2i"):
             a = np.array([r[k] for r in rows], float)
             out[k] = f"{a.mean():.2f} ± {a.std():.2f}" if len(a) else "n/a"
         return out
@@ -228,10 +229,10 @@ def main() -> None:
     md = [
         f"# Zero-Shot P2I-LReg End-to-End Evaluation ({len(ours_rows)} frames, split={args.split})",
         "",
-        "| Method | Dice P2I (%) | Dice Centred (%) | CD View (mm) | CD P2I (m²×1000) |",
-        "|---|---|---|---|---|",
-        f"| Stage 1 Rigid only (`d̂ = 0`) | {summary['rigid_only']['dice_p2i']} | {summary['rigid_only']['dice_centred']} | {summary['rigid_only']['cd_view_mm']} | {summary['rigid_only']['cd_p2i']} |",
-        f"| **Stage 1 + Stage 2 (Ours)** | {summary['stage1_plus_stage2']['dice_p2i']} | {summary['stage1_plus_stage2']['dice_centred']} | {summary['stage1_plus_stage2']['cd_view_mm']} | {summary['stage1_plus_stage2']['cd_p2i']} |",
+        "| Method | Dice Self-P2IR (%) | Dice Centred (%) | CD Vis2Reg (mm) | CD Sym (mm) | CD Self-P2IR (m²×1000) |",
+        "|---|---|---|---|---|---|",
+        f"| Stage 1 Rigid only (`d̂ = 0`) | {summary['rigid_only']['dice_p2i']} | {summary['rigid_only']['dice_centred']} | {summary['rigid_only']['cd_view_mm']} | {summary['rigid_only']['cd_sym_mm']} | {summary['rigid_only']['cd_p2i']} |",
+        f"| **Stage 1 + Stage 2 (Ours)** | {summary['stage1_plus_stage2']['dice_p2i']} | {summary['stage1_plus_stage2']['dice_centred']} | {summary['stage1_plus_stage2']['cd_view_mm']} | {summary['stage1_plus_stage2']['cd_sym_mm']} | {summary['stage1_plus_stage2']['cd_p2i']} |",
     ]
     report = "\n".join(md) + "\n"
     (args.out / "p2ilreg_eval_report.md").write_text(report)

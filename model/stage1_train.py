@@ -102,6 +102,8 @@ def load_compact_records(root: Path) -> Tuple[List[Dict[str, Any]], Dict[str, Di
             def_k = int(s["deformation_k"])
             cloud_clean = clean_cloud(s["cloud"].astype(np.float64), k=20, std_ratio=2.0)
             _, cloud_1024 = farthest_point_sample_np(cloud_clean, 1024, anchor_origin=False)
+            K_mat = s["K"].astype(np.float64)
+            img_w = float(s["mask"].shape[1])
             samples.append({
                 "index": idx,
                 "case": case,
@@ -111,6 +113,7 @@ def load_compact_records(root: Path) -> Tuple[List[Dict[str, Any]], Dict[str, Di
                 "R_true": s["R_true"].astype(np.float32),
                 "t_true": s["t_true"].astype(np.float32),
                 "sigma_true": float(s["sigma_true"]),
+                "fx_over_w": float(K_mat[0, 0] / max(img_w, 1.0)),
             })
         if case not in cases:
             with np.load(root / "cases" / f"{case}.npz", allow_pickle=False) as c:
@@ -149,14 +152,15 @@ def train_scale_head(
     rng = np.random.default_rng(seed)
     case_preop = {k: sample_fixed_points(v["dense_points"].astype(np.float32), 1024, rng) for k, v in cases.items()}
 
-    def _make_tensors(items: List[Dict[str, Any]]) -> Tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+    def _make_tensors(items: List[Dict[str, Any]]) -> Tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
         c_cam = torch.from_numpy(np.stack([it["cloud_1024"] for it in items])).to(device)
         p_xyz = torch.from_numpy(np.stack([case_preop[it["case"]] for it in items])).to(device)
+        fxw = torch.tensor([[it["fx_over_w"]] for it in items], dtype=torch.float32, device=device)
         log_s = torch.tensor([[np.log(it["sigma_true"])] for it in items], dtype=torch.float32, device=device)
-        return c_cam, p_xyz, log_s
+        return c_cam, p_xyz, fxw, log_s
 
-    tr_c, tr_p, tr_y = _make_tensors(train_samples)
-    va_c, va_p, va_y = _make_tensors(val_samples)
+    tr_c, tr_p, tr_f, tr_y = _make_tensors(train_samples)
+    va_c, va_p, va_f, va_y = _make_tensors(val_samples)
 
     best_va = float("inf")
     best_state = None
@@ -168,7 +172,7 @@ def train_scale_head(
             idx = perm[start : start + 16]
             c_b = tr_c[idx] + (torch.rand_like(tr_c[idx]) - 0.5) * 0.002
             p_b = tr_p[idx] + (torch.rand_like(tr_p[idx]) - 0.5) * 0.002
-            out = head(c_b, p_b)
+            out = head(c_b, p_b, fx_over_w=tr_f[idx])
             loss = (out["log_sigma"] - tr_y[idx]).abs().mean()
             opt.zero_grad()
             loss.backward()
@@ -177,7 +181,7 @@ def train_scale_head(
 
         head.eval()
         with torch.no_grad():
-            va_out = head(va_c, va_p)
+            va_out = head(va_c, va_p, fx_over_w=va_f)
             va_l1 = (va_out["log_sigma"] - va_y).abs().mean().item()
             if va_l1 < best_va:
                 best_va = va_l1
@@ -187,8 +191,8 @@ def train_scale_head(
         head.load_state_dict(best_state)
     head.eval()
     with torch.no_grad():
-        tr_out = head(tr_c, tr_p)
-        va_out = head(va_c, va_p)
+        tr_out = head(tr_c, tr_p, fx_over_w=tr_f)
+        va_out = head(va_c, va_p, fx_over_w=va_f)
         tr_rel = ((tr_out["sigma"] / torch.exp(tr_y)) - 1.0).abs().mean().item() * 100.0
         va_rel = ((va_out["sigma"] / torch.exp(va_y)) - 1.0).abs().mean().item() * 100.0
         metrics = {
@@ -382,7 +386,7 @@ def evaluate_stage1_on_records(
     posenet.eval()
     rng = np.random.default_rng(0)
     preds: Dict[int, Dict[str, Any]] = {}
-    rres, rtes, scale_errs, pose_errs = [], [], [], []
+    rres, rtes, scale_errs, scale_log_l1s, pose_errs = [], [], [], [], []
 
     with torch.no_grad():
         for rec in records:
@@ -394,7 +398,8 @@ def evaluate_stage1_on_records(
                 preop_1024 = preop_full[:1024]
                 c_1024 = torch.from_numpy(rec["cloud_1024"]).unsqueeze(0).to(device)
                 p_1024 = torch.from_numpy(preop_1024).unsqueeze(0).to(device)
-                s_out = scale_head(c_1024, p_1024)
+                f_1 = torch.tensor([[rec["fx_over_w"]]], dtype=torch.float32, device=device)
+                s_out = scale_head(c_1024, p_1024, fx_over_w=f_1)
                 sigma_hat = float(s_out["sigma"].item())
 
             cloud_full = sample_fixed_points(rec["cloud_clean"], n_pts, rng)
@@ -410,15 +415,20 @@ def evaluate_stage1_on_records(
             rres.append(rotation_error_deg(R_hat, R_gt))
             rtes.append(float(np.linalg.norm(t_hat - t_gt) * 1000.0))
             scale_errs.append(abs(sigma_hat / rec["sigma_true"] - 1.0) * 100.0)
+            scale_log_l1s.append(abs(np.log(max(sigma_hat, 1e-6)) - np.log(max(rec["sigma_true"], 1e-6))))
             p_pred = preop_full.astype(np.float64) @ R_hat.T + t_hat[None, :]
             p_gt = preop_full.astype(np.float64) @ R_gt.T + t_gt[None, :]
             pose_errs.append(float(np.linalg.norm(p_pred - p_gt, axis=1).mean() * 1000.0))
 
     metrics = {
         "rre_deg": float(np.mean(rres)),
+        "rre_med_deg": float(np.median(rres)),
         "rte_mm": float(np.mean(rtes)),
+        "rte_med_mm": float(np.median(rtes)),
+        "scale_log_l1": float(np.mean(scale_log_l1s)),
         "scale_rel_pct": float(np.mean(scale_errs)),
         "pose_pt_mm": float(np.mean(pose_errs)),
+        "pose_pt_med_mm": float(np.median(pose_errs)),
     }
     return preds, metrics
 
@@ -456,6 +466,9 @@ def cache_stage1_on_p2ilreg(
             preop_ct = (preop_dense - ct_origin).astype(np.float32)
             preop_full = sample_fixed_points(preop_ct, n_pts, rng)
             p_1024 = torch.from_numpy(preop_full[:1024]).unsqueeze(0).to(device)
+            cam_k = np.array(yaml.safe_load(open(pdir / "real/CAM_K.yml"))["00000"][0]["cam_K"], float).reshape(3, 3)
+            img_w = 3840.0 if pdir.name == "05" else 1920.0
+            f_1 = torch.tensor([[float(cam_k[0, 0] / img_w)]], dtype=torch.float32, device=device)
 
             frames = []
             for split in ("test_real", "train_real"):
@@ -481,7 +494,7 @@ def cache_stage1_on_p2ilreg(
                 _, c_1024_np = farthest_point_sample_np(cloud_clean, 1024, anchor_origin=False)
                 c_1024 = torch.from_numpy(c_1024_np.astype(np.float32)).unsqueeze(0).to(device)
 
-                sigma_hat = float(scale_head(c_1024, p_1024)["sigma"].item())
+                sigma_hat = float(scale_head(c_1024, p_1024, fx_over_w=f_1)["sigma"].item())
                 cloud_full = sample_fixed_points(cloud_clean, n_pts, rng)
                 cloud_corr = (cloud_full / max(sigma_hat, 1e-6)).astype(np.float32)
                 batch = build_kpconv_batch([preop_full], [cloud_corr], lepard_cfg.kpfcn_config, neighborhood_limits)
@@ -682,10 +695,11 @@ def main() -> None:
                 if va_m["pose_pt_mm"] < best_val_pose:
                     best_val_pose = va_m["pose_pt_mm"]
                     best_state = {k: v.detach().cpu().clone() for k, v in posenet.state_dict().items()}
+                    torch.save(best_state, args.out / "lepard_posenet.pt")
                 print(
                     f"ep {ep:3d}/{args.rigid_epochs} ({time.time() - t0:5.1f}s) | "
-                    f"focal={tr_loss_sum/n_batches:5.3f} rec={tr_rec_sum/n_batches:5.3f} tr_pose={tr_pose_sum/n_batches:5.1f}mm | "
-                    f"val(sigma_hat) RRE={va_m['rre_deg']:5.1f}deg RTE={va_m['rte_mm']:5.1f}mm pose={va_m['pose_pt_mm']:5.1f}mm | "
+                    f"focal={tr_loss_sum/n_batches:5.3f} rec={tr_rec_sum/n_batches:5.3f} prec={tr_prec_sum/n_batches:5.3f} tr_pose={tr_pose_sum/n_batches:5.1f}mm | "
+                    f"val(sigma_hat) RRE={va_m['rre_deg']:5.1f}deg (med {va_m['rre_med_deg']:4.1f}) RTE={va_m['rte_mm']:5.1f}mm (med {va_m['rte_med_mm']:4.1f}) pose={va_m['pose_pt_mm']:5.1f}mm | "
                     f"val(oracle_s) RRE={va_oracle['rre_deg']:5.1f}deg pose={va_oracle['pose_pt_mm']:5.1f}mm",
                     flush=True,
                 )

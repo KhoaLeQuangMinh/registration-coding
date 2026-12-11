@@ -25,8 +25,12 @@ def _pc1_range_torch(xyz: torch.Tensor) -> torch.Tensor:
     return (proj.max(dim=1).values - proj.min(dim=1).values).unsqueeze(-1)
 
 
-def compute_scale_scalars(cloud_cam: torch.Tensor, preop_xyz: torch.Tensor) -> torch.Tensor:
-    """Compute 6 explicit geometric summary scalars (B, 6) in metres."""
+def compute_scale_scalars(
+    cloud_cam: torch.Tensor,
+    preop_xyz: torch.Tensor,
+    fx_over_w: torch.Tensor | None = None,
+) -> torch.Tensor:
+    """Compute 7 explicit geometric summary scalars (B, 7): depths/spans in m + lens zoom fx/W."""
     z = cloud_cam[:, :, 2]                                             # (B, N_c)
     med_z = torch.median(z, dim=1).values.unsqueeze(-1)
     p10_z = torch.quantile(z, 0.10, dim=1).unsqueeze(-1)
@@ -35,7 +39,11 @@ def compute_scale_scalars(cloud_cam: torch.Tensor, preop_xyz: torch.Tensor) -> t
     preop_pc1 = _pc1_range_torch(preop_xyz)
     preop_span = preop_xyz.max(dim=1).values - preop_xyz.min(dim=1).values
     preop_diag = torch.linalg.norm(preop_span, dim=-1, keepdim=True)
-    return torch.cat([med_z, p10_z, p90_z, cloud_pc1, preop_pc1, preop_diag], dim=-1)
+    if fx_over_w is None:
+        fxw = torch.full_like(med_z, 0.80)
+    else:
+        fxw = fx_over_w.to(device=med_z.device, dtype=med_z.dtype).view(-1, 1)
+    return torch.cat([med_z, p10_z, p90_z, cloud_pc1, preop_pc1, preop_diag, fxw], dim=-1)
 
 
 class _PointNetEncoder(nn.Module):
@@ -63,7 +71,7 @@ class ScaleHead(nn.Module):
     def __init__(self, feat_dim: int = 256, hidden_dim: int = 128, scalars_only: bool = False):
         super().__init__()
         self.scalars_only = bool(scalars_only)
-        n_scalars = 6
+        n_scalars = 7
         if not self.scalars_only:
             self.cloud_enc = _PointNetEncoder(feat_dim)
             self.preop_enc = _PointNetEncoder(feat_dim)
@@ -83,8 +91,13 @@ class ScaleHead(nn.Module):
         nn.init.zeros_(self.mlp[-1].weight)
         nn.init.zeros_(self.mlp[-1].bias)
 
-    def forward(self, cloud_cam: torch.Tensor, preop_xyz: torch.Tensor) -> dict[str, torch.Tensor]:
-        scalars = compute_scale_scalars(cloud_cam, preop_xyz)
+    def forward(
+        self,
+        cloud_cam: torch.Tensor,
+        preop_xyz: torch.Tensor,
+        fx_over_w: torch.Tensor | None = None,
+    ) -> dict[str, torch.Tensor]:
+        scalars = compute_scale_scalars(cloud_cam, preop_xyz, fx_over_w=fx_over_w)
         if self.scalars_only:
             feat = scalars
         else:
